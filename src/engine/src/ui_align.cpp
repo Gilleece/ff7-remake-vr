@@ -52,6 +52,8 @@ struct Base {
     float game_fov = 0;
     FRotator base_level{};
     FVector base_loc{};
+    FVector interaction_third{};
+    int interaction_mode = 0;
     HostPose head{};
     double upm = 100.0;
     bool positional = true;
@@ -82,8 +84,21 @@ std::uintptr_t g_exe_base = 0, g_exe_end = 0;
 // one call on the game camera's view (docs/engine-module.md, "Interaction prompts").
 constexpr std::uintptr_t kTargetTestReturn = 0x1017c60;
 std::uintptr_t g_target_test_ret = 0;      // absolute return address (0: not found)
-std::atomic<bool> g_target_test_panel{false};  // [ui] align_target_test
+// [ui] align_target_test: 0 = original game camera, 1 = panel (existing),
+// 2 = RE8-inspired experimental camera: real HMD pose with the game's ORIGINAL FOV.
+// Mode 2 changes only the projection data returned to the field-target classifier,
+// and only in first person; it does not move the game camera or its render view.
+// Mode 4 extends mode 3's rescue to a narrow horizontal band reaching from
+// slightly above eye level down to floor height; mode 3 stays unchanged as control.
+std::atomic<int> g_target_test_mode{0};
 std::atomic<std::uint64_t> g_target_tests{0};
+std::atomic<std::uint64_t> g_target_head_applied{0};
+std::atomic<std::uint64_t> g_target_head_fallback{0};
+// Experimental mode 3: permit a nearby candidate rejected by the game's classifier
+// if it lies inside the HMD-centred cone.  All original occlusion/interaction actions
+// remain with the game's field-target manager; this changes only the classifier result.
+std::atomic<std::uint64_t> g_head_facing_checks{0}, g_head_facing_rescues{0};
+constexpr std::uintptr_t kTargetReturnFromClassifier = 0x190;
 
 // Markers outside the panel ([ui] align_clamp). The panel's view spans only the panel
 // (about 18 degrees above and below the eye line), so an object close to the player lies
@@ -178,7 +193,14 @@ struct ProbeView {
     bool valid = false;
     float x = 0, y = 0, w = 0;
 };
-thread_local ProbeView t_probe_game, t_probe_panel;
+thread_local ProbeView t_probe_game, t_probe_panel, t_probe_head;
+// Forward declaration: the probe can compare all three modes without applying one.
+bool align_target_head(std::uint8_t* data);
+const char* target_view_name(int mode) {
+    return mode == 4 ? "HMD tall vertical interaction band (experimental)" :
+           mode == 3 ? "HMD cone + facing rescue (experimental)" :
+           mode == 2 ? "HMD pose with game FOV" : mode == 1 ? "panel" : "game camera";
+}
 std::mutex g_probe_mutex;
 std::string g_probe_last, g_probe_key;
 std::uint64_t g_probe_lines = 0;
@@ -216,11 +238,69 @@ const char* verdict(const ProbeView& v, bool ellipse) {
     return (ellipse ? in_ellipse(v) : in_rect(v)) ? "passes" : "fails";
 }
 
+math::Vec vec(const FVector& v);  // existing helper is defined below
+
+// When the classifier never reaches GetProjectionData (e.g. due to the facing
+// check), a camera-only projection hook cannot fix that failure. Use the same
+// world HMD pose as align_target_head, then test the original cone (mode 3)
+// or a narrow horizontal / tall vertical region (mode 4).
+// We do NOT change candidate enumeration, distance calculation or wall traces.
+bool hmd_cone_contains(const float* loc, float player_d2, const std::uint8_t* param, bool tall_vertical_band) {
+    if (!loc || !param || !device::presenting() || !player::first_person_shown()) return false;
+    float max_d2 = 0;
+    std::memcpy(&max_d2, param + 0x10, sizeof(max_d2));
+    if (!(max_d2 > 0.0f) || !std::isfinite(max_d2) || !std::isfinite(player_d2) ||
+        player_d2 < 0.0f || player_d2 > max_d2) return false;
+    // Only rescue objects for which the original classifier requested a screen test.
+    if (param[0x1d] != 1) return false;
+    Base b;
+    { std::lock_guard lk(g_mutex); b = g_base; }
+    if (!b.valid || !(b.upm > 0.0) || !std::isfinite(b.upm)) return false;
+    const math::Quat level = math::quat_from_rotator(b.base_level);
+    const math::Quat pose = math::normalize(math::mul(level, math::xr_to_ue_quat(b.head.orientation)));
+    math::Vec eye = vec(b.base_loc);
+    if (b.positional) eye = math::add(eye, math::rotate(level, math::scale(math::xr_to_ue_position(b.head.position), b.upm)));
+    const math::Vec f = math::rotate(pose, math::Vec{1, 0, 0});
+    const math::Vec v{static_cast<double>(loc[0]) - eye.x, static_cast<double>(loc[1]) - eye.y,
+                      static_cast<double>(loc[2]) - eye.z};
+    const double dot = f.x*v.x + f.y*v.y + f.z*v.z;
+    const double ff = f.x*f.x + f.y*f.y + f.z*f.z;
+    const double vv = v.x*v.x + v.y*v.y + v.z*v.z;
+    constexpr double cos25sq = 0.8213938048432696; // cos(25 deg)^2
+    if (!tall_vertical_band) {
+        // Original mode 3: symmetrical 25-degree cone around the HMD look vector.
+        return std::isfinite(dot) && std::isfinite(ff) && std::isfinite(vv) &&
+               dot > 0.0 && ff > 0.0 && vv > 1.0 && dot*dot >= cos25sq * ff * vv;
+    }
+    // Mode 4: retain the HMD's horizontal heading but ignore its vertical tilt.
+    // Give downward targets their own wide pitch range without widening sideways
+    // or moving the underlying game camera, HUD, selection radius or wall tests.
+    // UE world axes: Z is vertical; X/Y is the floor plane.
+    const double forward_xy2 = f.x*f.x + f.y*f.y;
+    const double to_xy2 = v.x*v.x + v.y*v.y;
+    if (!std::isfinite(forward_xy2) || !std::isfinite(to_xy2) ||
+        !std::isfinite(v.z) || forward_xy2 <= 0.01 || vv <= 1.0) return false;
+    const double forward_dot = f.x*v.x + f.y*v.y;
+    constexpr double kUnderfootRadiusCm = 20.0;
+    if (to_xy2 > kUnderfootRadiusCm*kUnderfootRadiusCm) {
+        if (!(forward_dot > 0.0 &&
+              forward_dot*forward_dot >= cos25sq * forward_xy2 * to_xy2)) return false;
+    } else if (v.z >= 0.0) {
+        return false; // a target almost directly beneath the headset, not above
+    }
+    constexpr double kDeg = 3.14159265358979323846 / 180.0;
+    const double pitch = std::atan2(v.z, std::sqrt(to_xy2));
+    // The 20-cm underfoot exception covers the last few degrees toward -90.
+    return pitch <= 15.0*kDeg &&
+           (pitch >= -85.0*kDeg || to_xy2 <= kUnderfootRadiusCm*kUnderfootRadiusCm);
+}
+
 std::uint64_t classifier_detour(void* out, float d, const float* loc, std::uint64_t a4, std::uint8_t* param, std::uint64_t a6, std::uint64_t a7,
                                 std::uint64_t a8, std::uint64_t a9, std::uint64_t a10, std::uint64_t a11) {
     t_probe_loc = loc;
     t_probe_game = ProbeView{};
     t_probe_panel = ProbeView{};
+    t_probe_head = ProbeView{};
     const std::uint64_t r = g_probe_hook.original<ClassifierFn>()(out, d, loc, a4, param, a6, a7, a8, a9, a10, a11);
     t_probe_loc = nullptr;
     if (g_probe_on.load(std::memory_order_relaxed) && loc) {
@@ -234,17 +314,17 @@ std::uint64_t classifier_detour(void* out, float d, const float* loc, std::uint6
             screen = param[0x1d];
         }
         const std::string line = std::format(
-            "target ({:.0f},{:.0f},{:.0f}) d {:.0f} (max {:.0f}) screen test {} ellipse {} margins {:.2f} {:.2f} {:.2f} {:.2f} | game view ({:.2f},{:.2f}) {} | panel view ({:.2f},{:.2f}) {} | "
-            "result {} on the {} view",
+            "target ({:.0f},{:.0f},{:.0f}) d {:.0f} (max {:.0f}) screen test {} ellipse {} margins {:.2f} {:.2f} {:.2f} {:.2f} | game ({:.2f},{:.2f}) {} | panel ({:.2f},{:.2f}) {} | HMD+gameFOV ({:.2f},{:.2f}) {} | "
+            "result {} on {}",
             l[0], l[1], l[2], std::sqrt(std::max(0.0f, d)), std::sqrt(std::max(0.0f, maxd)), screen, ellipse, margins[0], margins[1], margins[2], margins[3], t_probe_game.x, t_probe_game.y,
-            verdict(t_probe_game, ellipse == 1), t_probe_panel.x, t_probe_panel.y, verdict(t_probe_panel, ellipse == 1), static_cast<int>(r & 0xff),
-            g_target_test_panel.load() ? "panel's" : "game camera's");
+            verdict(t_probe_game, ellipse == 1), t_probe_panel.x, t_probe_panel.y, verdict(t_probe_panel, ellipse == 1), t_probe_head.x, t_probe_head.y,
+            verdict(t_probe_head, ellipse == 1), static_cast<int>(r & 0xff), target_view_name(g_target_test_mode.load()));
         const double now = GetTickCount64() / 1000.0;
         // one line per change of the verdicts (inside/outside, result, view), at most every
         // 0.5 s, and every 2 s otherwise
-        const std::string key = std::format("{:.0f},{:.0f} {} {} {} {}", l[0], l[1], verdict(t_probe_game, ellipse == 1),
-                                            verdict(t_probe_panel, ellipse == 1), static_cast<int>(r & 0xff),
-                                            g_target_test_panel.load() ? 1 : 0);
+        const std::string key = std::format("{:.0f},{:.0f} {} {} {} {} {}", l[0], l[1], verdict(t_probe_game, ellipse == 1),
+                                            verdict(t_probe_panel, ellipse == 1), verdict(t_probe_head, ellipse == 1), static_cast<int>(r & 0xff),
+                                            g_target_test_mode.load());
         std::lock_guard lk(g_probe_mutex);
         g_probe_last = line;
         if (now >= g_probe_next || (key != g_probe_key && now >= g_probe_next - 1.5)) {
@@ -254,7 +334,38 @@ std::uint64_t classifier_detour(void* out, float d, const float* loc, std::uint6
             log::info("ui: field-target probe: {}", line);
         }
     }
+    // A return value of 1 indicates a rejected candidate in the analysed build.
+    // Only try to rescue it when it is within the game's own distance limit.
+    // Mode 3 uses the original HMD cone; mode 4 widens DOWN, not sideways.
+    // The caller still runs its normal occlusion tests.
+    const int test_mode = g_target_test_mode.load(std::memory_order_relaxed);
+    if ((test_mode == 3 || test_mode == 4) &&
+        player::first_person_shown() && loc && param && (r & 0xff) == 1) {
+        ++g_head_facing_checks;
+        if (hmd_cone_contains(loc, d, param, test_mode == 4)) {
+            ++g_head_facing_rescues;
+            return (r & ~std::uint64_t{0xff}) | 2;
+        }
+    }
     return r;
+}
+
+// Locate the classifier strictly relative to the *verified* interaction
+// GetProjectionData call. Never hook a guessed absolute address on Epic.
+std::uintptr_t validated_classifier() {
+    if (!g_target_test_ret || !g_exe_base ||
+        g_target_test_ret < g_exe_base + kTargetReturnFromClassifier) return 0;
+    const std::uintptr_t candidate = g_target_test_ret - kTargetReturnFromClassifier;
+    static constexpr std::uint8_t prologue[] =
+        {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x70, 0x10};
+    if (candidate < g_exe_base || candidate + sizeof(prologue) > g_exe_end) return 0;
+    if (std::memcmp(reinterpret_cast<const void*>(candidate), prologue, sizeof(prologue)) != 0) return 0;
+    return candidate;
+}
+bool ensure_classifier_hook() {
+    if (g_probe_hook.installed()) return true;
+    const auto address = validated_classifier();
+    return address && g_probe_hook.create(reinterpret_cast<void*>(address), &classifier_detour);
 }
 
 Chain capture_chain() {
@@ -284,7 +395,7 @@ math::Vec axis_combo(const math::Vec& a, const math::Vec& fwd, const math::Vec& 
 
 #if FF7VR_ENGINE_WITH_RENDER
 // Replaces the full pass's view with the panel's (see the header).
-bool align(std::uint8_t* data) {
+bool align(std::uint8_t* data, bool is_field_target = false) {
     render::UiPanelPlacement p;
     if (!render::UiPanel(&p) || p.align != 1 || !device::presenting()) {
         ++g_skipped;
@@ -306,7 +417,11 @@ bool align(std::uint8_t* data) {
     // headset's origin makes the frustum off-centre, so a marker stays on the line from the
     // head to its object when the head leans.
     math::Quat qp = math::quat_from_rotator(b.base_level);
-    math::Vec pp = vec(b.base_loc);
+    // Select a virtual origin only for this projection. Keep the HUD7 axes and HMD pose.
+    const bool use_third = p.headLocked && g_target_test_mode.load() == 1 &&
+        (b.interaction_mode == 2 || (b.interaction_mode == 1 && is_field_target)) &&
+        player::first_person_shown() && !player::event_sequence_playing();
+    math::Vec pp = vec(use_third ? b.interaction_third : b.base_loc);
     if (b.positional) pp = math::add(pp, math::rotate(qp, math::scale(math::xr_to_ue_position(b.head.position), b.upm)));
     double hx = 0, hy = 0, hz = 0;  // the head in the panel's space (headset's space, metres)
     if (p.headLocked) {
@@ -368,6 +483,19 @@ bool align(std::uint8_t* data) {
     for (int i = 0; i < 4; ++i)
         for (int j = 0; j < 4; ++j) proj[i * 4 + j] = m.M[i][j];
     ++g_aligned;
+    if (use_third) {
+        static std::atomic<bool> reported_target{false}, reported_other{false};
+        auto& flag = is_field_target ? reported_target : reported_other;
+        if (!flag.exchange(true)) {
+            const auto delta = sub(vec(b.interaction_third), vec(b.base_loc));
+            log::info("ORIGIN9: mode={} field_target={} third-eye offset cm=({:.1f},{:.1f},{:.1f})",
+                      b.interaction_mode, is_field_target, delta.x, delta.y, delta.z);
+        }
+    }
+    if (p.headLocked) {
+        static std::atomic<bool> once{false};
+        if (!once.exchange(true)) log::info("HUD7: head-locked projection applied to UI");
+    }
     {
         std::lock_guard lk(g_mutex);
         g_last.l = static_cast<float>(l);
@@ -382,6 +510,51 @@ bool align(std::uint8_t* data) {
     }
     return true;
 }
+
+// RE8-style interaction-only substitution: just before the game's field-target
+// classifier consumes its projection, provide a view from the headset's midpoint.
+// Keep the *game's* projection/FOV rather than the narrow HUD panel frustum, so
+// we can distinguish camera-origin problems from panel-frustum clipping.
+// Important: this never changes the persistent game camera and thus needs no
+// post-hook restoration. All other GetProjectionData callers are unchanged.
+bool align_target_head(std::uint8_t* data) {
+    if (!data || !device::presenting() || !player::first_person_shown()) return false;
+    Base b;
+    {
+        std::lock_guard lk(g_mutex);
+        b = g_base;
+    }
+    if (!b.valid || !(b.upm > 0.0) || !std::isfinite(b.upm)) return false;
+    const math::Quat qp = math::normalize(math::mul(math::quat_from_rotator(b.base_level), math::xr_to_ue_quat(b.head.orientation)));
+    math::Vec pp = vec(b.base_loc);
+    if (b.positional) pp = math::add(pp, math::rotate(math::quat_from_rotator(b.base_level),
+                                                     math::scale(math::xr_to_ue_position(b.head.position), b.upm)));
+    const math::Quat qgi = math::conjugate(math::quat_from_rotator(b.game_rot));
+    const math::Quat q_rel = math::normalize(math::mul(qgi, qp));
+    const math::Vec p_rel = math::rotate(qgi, sub(pp, vec(b.game_loc)));
+    float* vr = reinterpret_cast<float*>(data + kViewRotation);
+    const math::Vec right{vr[0], vr[4], vr[8]}, up{vr[1], vr[5], vr[9]}, fwd{vr[2], vr[6], vr[10]};
+    const float* origin = reinterpret_cast<const float*>(data + kViewOrigin);
+    const math::Vec cam{origin[0], origin[1], origin[2]};
+    const math::Vec pf = axis_combo(math::rotate(q_rel, math::Vec{1, 0, 0}), fwd, right, up);
+    const math::Vec pr = axis_combo(math::rotate(q_rel, math::Vec{0, 1, 0}), fwd, right, up);
+    const math::Vec pu = axis_combo(math::rotate(q_rel, math::Vec{0, 0, 1}), fwd, right, up);
+    const math::Vec po = math::add(cam, axis_combo(p_rel, fwd, right, up));
+    for (const double v : {pf.x, pf.y, pf.z, pr.x, pr.y, pr.z, pu.x, pu.y, pu.z, po.x, po.y, po.z})
+        if (!std::isfinite(v)) return false;
+    float* o = reinterpret_cast<float*>(data + kViewOrigin);
+    o[0] = static_cast<float>(po.x);
+    o[1] = static_cast<float>(po.y);
+    o[2] = static_cast<float>(po.z);
+    const double cols[3][3] = {{pr.x, pr.y, pr.z}, {pu.x, pu.y, pu.z}, {pf.x, pf.y, pf.z}};
+    for (int i = 0; i < 3; ++i) {
+        for (int c = 0; c < 3; ++c) vr[i * 4 + c] = static_cast<float>(cols[c][i]);
+        vr[i * 4 + 3] = 0.0f;
+    }
+    vr[12] = vr[13] = vr[14] = 0.0f;
+    vr[15] = 1.0f;
+    return true;
+}
 #endif
 
 bool detour(const void* local_player, void* viewport, std::int32_t pass, std::uint8_t* data) {
@@ -391,8 +564,11 @@ bool detour(const void* local_player, void* viewport, std::int32_t pass, std::ui
     if (ok && pass == 0 && data) {
         ++g_full;
         bool excluded = false;
+        bool wants_target_head = false;
+        bool is_field_target = false;
         if (g_target_test_ret && reinterpret_cast<std::uintptr_t>(_ReturnAddress()) == g_target_test_ret) {
             ++g_target_tests;
+            is_field_target = true;
             if (g_probe_on.load(std::memory_order_relaxed) && t_probe_loc) {
                 float loc[3];
                 std::memcpy(loc, t_probe_loc, sizeof(loc));
@@ -406,9 +582,17 @@ bool detour(const void* local_player, void* viewport, std::int32_t pass, std::ui
                     --g_aligned;
                     t_probe_panel = project(copy, loc);
                 }
+                std::memcpy(copy, data, sizeof(copy));
+                if (align_target_head(copy)) t_probe_head = project(copy, loc);
 #endif
             }
-            if (!g_target_test_panel.load(std::memory_order_relaxed)) excluded = true;
+            const int mode = g_target_test_mode.load(std::memory_order_relaxed);
+            if (mode == 2 || mode == 3 || mode == 4) {
+                if (player::first_person_shown()) wants_target_head = true;
+                else excluded = true;
+            } else if (mode == 0) {
+                excluded = true;
+            }
         }
         if (g_capture.load(std::memory_order_relaxed) || g_have_skip.load(std::memory_order_relaxed)) {
             const Chain c = capture_chain();
@@ -418,7 +602,10 @@ bool detour(const void* local_player, void* viewport, std::int32_t pass, std::ui
                 if (r && g_skip.contains(r)) excluded = true;
         }
         if (excluded) ++g_excluded;
-        else t_panel_view = align(data);
+        else if (wants_target_head) {
+            if (align_target_head(data)) ++g_target_head_applied;
+            else { ++g_target_head_fallback; ++g_skipped; }
+        } else t_panel_view = align(data, is_field_target);
     }
 #endif
     return ok;
@@ -489,6 +676,10 @@ float* place_detour(float* out, void* controller, std::uint8_t* widget, const fl
     float* r = g_place_hook.original<PlaceFn>()(out, controller, widget, world);
     t_pin = false;
     ++g_place_calls;
+#if FF7VR_ENGINE_WITH_RENDER
+    if (pin && t_pin_hit && widget && !player::in_battle() && !player::scripted_camera())
+        render::MarkFieldPrompt(g_prompt_x.load(), g_prompt_y.load());
+#endif
     // No projection reached (no controller, or the game had no view this frame): the game
     // keeps the icon collapsed at its last place.
     if (pin && !t_pin_hit) ++g_place_noproj;
@@ -585,7 +776,8 @@ void set_skip(const std::string& list) {
     g_have_skip = !g_skip.empty();
 }
 
-void set_target_test_panel(bool panel) { g_target_test_panel = panel; }
+void set_target_test_mode(int mode) { g_target_test_mode = mode >= 0 && mode <= 4 ? mode : 0; }
+void set_target_test_panel(bool panel) { set_target_test_mode(panel ? 1 : 0); }
 
 void set_clamp(bool on) { g_clamp = on; }
 
@@ -613,19 +805,23 @@ std::string callers_command(const std::string& args) {
     if (w == "targettest") {
         std::string v;
         in >> v;
-        if (v == "0" || v == "1") g_target_test_panel = v == "1";
-        return std::format("ok field-target test call {} ({}), {} calls; it sees the {} view", g_target_test_ret ? "found" : "not found",
-                           g_target_test_ret ? std::format("+0x{:x}", kTargetTestReturn) : std::string("unknown build"), g_target_tests.load(),
-                           g_target_test_panel.load() ? "panel's" : "game camera's");
+        if ((v == "3" || v == "4") && !ensure_classifier_hook())
+            return "err mode 3/4 cannot start: the interaction classifier was not safely identified on this executable";
+        if (v == "0" || v == "1" || v == "2" || v == "3" || v == "4") set_target_test_mode(v[0] - '0');
+        return std::format("ok field-target test call {} ({}), {} calls; mode {} ({}), HMD applied {}, fallback {}",
+                           g_target_test_ret ? "found" : "not found",
+                           g_target_test_ret ? std::format("+0x{:x}", g_target_test_ret - g_exe_base) : std::string("unresolved"),
+                           g_target_tests.load(), g_target_test_mode.load(), target_view_name(g_target_test_mode.load()),
+                           g_target_head_applied.load(), g_target_head_fallback.load()) +
+               std::format(" | classifier hook {}, facing checked {}, rescued {}",
+                           g_probe_hook.installed() ? "installed" : "off",
+                           g_head_facing_checks.load(), g_head_facing_rescues.load());
     }
     if (w == "targetprobe") {
         std::string v;
         in >> v;
         if (v == "on" && !g_probe_hook.installed()) {
-            const auto* f = reinterpret_cast<const std::uint8_t*>(g_exe_base + kClassifier);
-            static const std::uint8_t kPrologue[] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x70, 0x10};
-            if (!g_target_test_ret || std::memcmp(f, kPrologue, sizeof(kPrologue)) != 0) return "err the field-target classifier is not at its known place";
-            if (!g_probe_hook.create(reinterpret_cast<void*>(g_exe_base + kClassifier), &classifier_detour)) return "err probe hook failed";
+            if (!ensure_classifier_hook()) return "err field-target classifier signature / call relation not verified on this build";
         }
         if (v == "on" || v == "off") g_probe_on = v == "on";
         std::lock_guard lk(g_probe_mutex);
@@ -678,22 +874,47 @@ void start(std::uintptr_t base, bool known) {
         log::warn("ui: ULocalPlayer::GetProjectionData at +0x{:x}, expected +0x{:x} for this build; UI markers are not aligned", rva, kExpectRva);
         return;
     }
+    // On unrecognised builds, allow the same guarded checks at the known RVAs.
+    // Never force a hook when its expected instructions or address do not match.
+    if (!known) log::info("ui: unknown build: testing known UI call sites with original RVA and byte checks (not forcing hooks)");
     // The field-target test's call site, checked byte for byte: `xor r8d, r8d` (pass 0)
     // 0x16 bytes before the return address and `call qword ptr [rax+0x290]` right before it.
-    if (known && g_exe_end > base + kTargetTestReturn) {
+    if (g_exe_end > base + kTargetTestReturn) {
         static const std::uint8_t kCall[] = {0xFF, 0x90, 0x90, 0x02, 0x00, 0x00};
         static const std::uint8_t kPass0[] = {0x45, 0x33, 0xC0};
         const auto* ret = reinterpret_cast<const std::uint8_t*>(base + kTargetTestReturn);
         if (std::memcmp(ret - 6, kCall, sizeof(kCall)) == 0 && std::memcmp(ret - 0x16, kPass0, sizeof(kPass0)) == 0)
             g_target_test_ret = base + kTargetTestReturn;
     }
-    if (!g_target_test_ret) log::warn("ui: field-target test call not found; [ui] align_target_test has no effect");
+    // Epic builds are often marked 'unknown', but a unique validated call-site
+    // signature is enough to apply this narrowly scoped interaction-only hook.
+    // The signature is conservative: xor r8d,r8d (pass=0), 13 instruction bytes,
+    // then call [rax+0x290]. A nonunique or absent match disables the feature.
+    if (!g_target_test_ret) {
+        constexpr const char* kTargetCallSignature =
+            "45 33 C0 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? FF 90 90 02 00 00";
+        const auto sites = pattern::scan_module(base, kTargetCallSignature, pattern::Sections::Executable, 8);
+        if (sites.unique()) {
+            const auto ret = sites.first() + 0x16;
+            if (ret <= g_exe_end && ret > base) {
+                g_target_test_ret = ret;
+                log::info("ui: field-target test resolved by unique guarded signature at +0x{:x} (unknown build allowed)", ret - base);
+            }
+        } else {
+            log::warn("ui: field-target call-site signature matched {} sites; refusing ambiguous override", sites.matches.size());
+        }
+    }
+    if (!g_target_test_ret) log::warn("ui: field-target test call not found; [ui] align_target_test modes 2/3/4 have no effect");
     if (!g_hook.create(reinterpret_cast<void*>(r.first()), &detour)) {
         log::warn("ui: GetProjectionData hook could not be installed; UI markers are not aligned");
         return;
     }
     g_ready = true;
     log::info("ui: marker alignment hook installed (ULocalPlayer::GetProjectionData +0x{:x})", rva);
+    if (g_target_test_mode.load(std::memory_order_relaxed) >= 3 && !ensure_classifier_hook()) {
+        log::warn("ui: mode 3/4 could not validate classifier; switching to mode 0 (original interaction)");
+        g_target_test_mode = 0;
+    }
 
     // Markers outside the panel ([ui] align_clamp): FSceneView::ProjectWorldToScreen and the
     // return addresses of its two widget callers, each checked at its call instruction
@@ -705,7 +926,7 @@ void start(std::uintptr_t base, bool known) {
         return;
     }
     const auto calls_project = [&](std::uintptr_t ret) {
-        if (!known || g_exe_end <= base + ret) return false;
+        if (g_exe_end <= base + ret) return false;
         const auto* p = reinterpret_cast<const std::uint8_t*>(base + ret);
         std::int32_t rel = 0;
         std::memcpy(&rel, p - 4, sizeof(rel));
@@ -725,14 +946,14 @@ void start(std::uintptr_t base, bool known) {
               g_ret_statics ? " UGameplayStatics" : "", g_ret_layout ? " UWidgetLayoutLibrary" : "");
 
     // The interaction prompt at a fixed place ([ui] prompt_fixed): the field target icon's
-    // placer, known build only (the widget offsets it writes were read in this build).
+    // placer, guarded by its original signature, RVA and instruction-byte checks.
     if (!g_ret_statics) {
         log::warn("ui: UGameplayStatics::ProjectWorldToScreen's call is not at its known place; [ui] prompt_fixed has no effect");
         return;
     }
     const auto pl = pattern::scan_module(base, kPlacePattern, pattern::Sections::Executable, 2);
     const auto* f = pl.unique() ? reinterpret_cast<const std::uint8_t*>(pl.first()) : nullptr;
-    if (!known || !f || pl.first() - base != kPlaceRva || f[kPlaceCallReturn - kPlaceRva - 5] != 0xE8 ||
+    if (!f || pl.first() - base != kPlaceRva || f[kPlaceCallReturn - kPlaceRva - 5] != 0xE8 ||
         std::memcmp(f + kPlaceStoreLeft, kStoreLeft, sizeof(kStoreLeft)) != 0 ||
         std::memcmp(f + kPlaceStoreTop, kStoreTop, sizeof(kStoreTop)) != 0 ||
         std::memcmp(f + kPlaceStoreAnchors, kStoreAnchors, sizeof(kStoreAnchors)) != 0 ||
@@ -758,6 +979,7 @@ void publish(const FRotator& game_rot, const FVector& game_loc, float game_fov_d
         g_base.game_fov = game_fov_deg;
         g_base.base_level = base_level;
         g_base.base_loc = base_loc;
+        g_base.interaction_mode = player::interaction_origin(g_base.interaction_third);
         g_base.head = head;
         g_base.upm = units_per_metre;
         g_base.positional = positional;
@@ -794,7 +1016,7 @@ std::string status() {
                        "camera rot {:.4f} {:.4f} {:.4f} loc {:.2f} {:.2f} {:.2f}; eye base rot {:.4f} {:.4f} {:.4f} loc {:.2f} {:.2f} {:.2f}; "
                        "head pos {:.4f} {:.4f} {:.4f} quat {:.4f} {:.4f} {:.4f} {:.4f}; units per metre {:.1f}",
                        g_ready.load() ? "installed" : "off", g_full.load(), g_aligned.load(), g_skipped.load(), g_target_tests.load(),
-                       g_target_test_panel.load() ? "panel's" : "game camera's", b.game_fov, b.game_rot.Pitch,
+                       target_view_name(g_target_test_mode.load()), b.game_fov, b.game_rot.Pitch,
                        std::atan(g_last.l) * k, std::atan(g_last.r) * k, std::atan(g_last.b) * k, std::atan(g_last.t) * k, g_last.offset_cm,
                        b.game_rot.Pitch, b.game_rot.Yaw, b.game_rot.Roll, b.game_loc.X, b.game_loc.Y, b.game_loc.Z, b.base_level.Pitch,
                        b.base_level.Yaw, b.base_level.Roll, b.base_loc.X, b.base_loc.Y, b.base_loc.Z, b.head.position.x, b.head.position.y,

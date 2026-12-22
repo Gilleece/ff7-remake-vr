@@ -407,7 +407,16 @@ void CalculateStereoViewOffset(void*, EStereoscopicPass pass, FRotator* rotation
     ++g_count.view_offset;
     const int e = eye_index(pass);
     const Settings& s = g_settings;
+    // v0.3: sample the exact camera composition path, on the left eye only.
+    // The screen phase skips the usual Decoupled Pitch calculation entirely.
+    static auto v03_last_eye_log = std::chrono::steady_clock::time_point{};
+    const auto v03_now = std::chrono::steady_clock::now();
+    const bool v03_eye_snapshot = e == 0 && v03_now - v03_last_eye_log >= std::chrono::seconds(1);
+    if (v03_eye_snapshot) v03_last_eye_log = v03_now;
     if (g.screen) {
+        if (v03_eye_snapshot)
+            log::info("DLCV03 pitch: tick={} SCREEN_PHASE=1 active={} event={} (stereo pitch decision bypassed)",
+                      g.ticks, g_active.load() ? 1 : 0, player::event_sequence_playing() ? 1 : 0);
         // Screen phase: both eyes see the game's own camera (no head pose, no eye offset, no
         // camera mode) with its field of view (GetStereoProjectionMatrix), so the centre crop of
         // the left eye that the mirror draws is the flat game's picture. The FOV follows the
@@ -440,12 +449,18 @@ void CalculateStereoViewOffset(void*, EStereoscopicPass pass, FRotator* rotation
     // scripted move, a cutscene shown in 3D) is framed by its pitch; with the pitch dropped
     // the player looks past the action and has to search for it. Such a shot keeps the
     // camera's pitch. Its roll is dropped as before (roll never changes where the camera
-    // points), and the follow camera and the camera modes stay level. Not in a battle: there
-    // the game's camera frames the enemies, misses the character often and pitches all the
-    // time, and it would tilt the player's head several times per fight.
+    // points), and the follow camera and the camera modes stay level. v1.6 normally excludes
+    // battles: its camera often pitches to frame enemies. Opt in to those scripted battle
+    // shots with [stereo] scripted_pitch_battle (default 0, preserving v1.6 behavior).
     const bool scripted_pitch = s.scripted_pitch.load();
     player::set_battle_signal_wanted(scripted_pitch);
-    const bool scripted_tilt = scripted_pitch && decoupled && !force_decouple && player::scripted_camera() && !player::in_battle();
+    const bool battle_allowed = s.scripted_pitch_battle.load() || !player::in_battle();
+    // Preserve the original authored-camera test. Add the directly measured
+    // LevelSequencePlayer.IsPlaying signal for DLC scenes whose camera is still
+    // treated as a first-person/follow camera (force_decouple may be true).
+    const bool event_sequence = player::event_sequence_playing();
+    const bool scripted_tilt = scripted_pitch && decoupled &&
+                               ((!force_decouple && player::scripted_camera() && battle_allowed) || event_sequence);
     if (scripted_tilt) base_rot.Roll = 0.0f;
     if (e == 0 && scripted_tilt != g.scripted_tilt) {
         g.scripted_tilt = scripted_tilt;
@@ -462,7 +477,20 @@ void CalculateStereoViewOffset(void*, EStereoscopicPass pass, FRotator* rotation
     in.camera_rotation = base_rot;
     in.camera_location = base_loc;
     in.units_per_metre = static_cast<double>(world_to_meters > 0 ? world_to_meters : 100.0f) * s.world_scale.load();
-    in.decouple_pitch = (decoupled && !scripted_tilt) || force_decouple;
+    // For an event sequence, override even first-person's force_decouple;
+    // otherwise the new detector would never disable the pitch decoupling.
+    in.decouple_pitch = (decoupled || force_decouple) && !scripted_tilt;
+    if (v03_eye_snapshot) {
+        log::info("DLCV03 pitch: tick={} SCREEN_PHASE=0 active={} config_decouple={} config_scripted_pitch={} "
+                  "config_battle={} event={} scripted_camera={} force_decouple={} battle_allowed={} "
+                  "scripted_tilt={} FINAL_decouple={} game_pitch={:.1f} base_pitch={:.1f}",
+                  g.ticks, g_active.load() ? 1 : 0, decoupled ? 1 : 0,
+                  scripted_pitch ? 1 : 0, s.scripted_pitch_battle.load() ? 1 : 0,
+                  event_sequence ? 1 : 0, player::scripted_camera() ? 1 : 0,
+                  force_decouple ? 1 : 0, battle_allowed ? 1 : 0,
+                  scripted_tilt ? 1 : 0, in.decouple_pitch ? 1 : 0,
+                  game_rot.Pitch, base_rot.Pitch);
+    }
     in.positional = s.positional.load();
     in.eye = g.views[e].pose;
     in.head = g.frame.head;

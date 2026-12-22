@@ -30,6 +30,7 @@
 namespace ff7vr::engine::player {
 
 struct Settings {
+    std::atomic<int> interaction_origin{0};  // 0 HUD7, 1 field targets, 2 all HUD7 projections
     std::atomic<bool> level_boom{true};      // [camera] boom = level | game
     std::atomic<float> pivot_height{55.0f};  // [camera] pivot_height (cm above the pawn's location)
     std::atomic<float> aim_tolerance{75.0f}; // [camera] aim_tolerance: the pivot's largest distance from the camera's line of sight (cm)
@@ -79,6 +80,12 @@ bool adjust_camera(ue::FRotator& rotation, ue::FVector& location, bool decoupled
 // follow mode applies: a cutscene, a conversation's authored shot, a scripted move) and no
 // move between camera modes is running. Used by the fade on camera cuts ([comfort] cut_fade_ms).
 bool scripted_camera();
+
+// Game thread only. Last completed character-follow camera sample.
+bool following_character();
+// Game thread, after adjust_camera. Never changes the eye transforms.
+int interaction_origin(ue::FVector& out);
+bool event_sequence_playing();
 // Any thread: the battle signal is read every frame also when neither the automatic third
 // person nor [camera] combat needs it, for in_battle().
 void set_battle_signal_wanted(bool wanted);

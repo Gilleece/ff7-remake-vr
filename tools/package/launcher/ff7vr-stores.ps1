@@ -148,10 +148,38 @@ function Get-EpicManifestDir {
     return (Join-Path $pd 'Epic\EpicGamesLauncher\Data\Manifests')
 }
 
+
+function Find-ExtraEpicInstall {
+    $roots = @()
+    try {
+        $dat = Join-Path $env:ProgramData 'Epic\UnrealEngineLauncher\LauncherInstalled.dat'
+        $db = Get-Content -LiteralPath $dat -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        foreach ($entry in $db.InstallationList) {
+            $loc = [string](Get-PropValue $entry 'InstallLocation')
+            if ($loc -match '^[A-Za-z]:[\\/]') { $roots += $loc }
+        }
+    } catch { }
+    foreach ($disk in [System.IO.DriveInfo]::GetDrives()) {
+        if ($disk.DriveType -ne 'Fixed' -or -not $disk.IsReady) { continue }
+        foreach ($rel in @('Epic Games\FFVIIRemakeIntergrade','Program Files\Epic Games\FFVIIRemakeIntergrade','EpicGames\FFVIIRemakeIntergrade')) {
+            $roots += [IO.Path]::Combine($disk.Name,$rel)
+        }
+    }
+    foreach ($dir in ($roots | Select-Object -Unique)) {
+        try {
+            $game = Join-Path $dir 'End\Binaries\Win64\ff7remake_.exe'
+            if ((Test-Path -LiteralPath $game -PathType Leaf) -and
+                (Test-Path -LiteralPath (Join-Path $dir 'ff7remake.exe') -PathType Leaf)) {
+                return New-GameInstall 'epic' $game 'Epic AutoStart v0.3'
+            }
+        } catch { }
+    }
+}
+
 function Get-EpicInstalls {
     $out = @()
     $dir = Get-EpicManifestDir
-    if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { return $out }
+    if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { return Find-ExtraEpicInstall }
     foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter '*.item' -File -ErrorAction SilentlyContinue)) {
         $m = $null
         try { $m = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction Stop | ConvertFrom-Json } catch { continue }
@@ -175,6 +203,8 @@ function Get-EpicInstalls {
             CatalogItemId = [string](Get-PropValue $m 'CatalogItemId')
         }
     }
+    # v0.3: preserve manifest results, then check Epic records and common paths.
+    if ($out.Count -eq 0) { return Find-ExtraEpicInstall }
     return $out
 }
 
@@ -182,12 +212,8 @@ function Get-EpicInstalls {
 # (namespace:item:app) is what the launcher's own desktop shortcuts use; the short form
 # (app name only) when the manifest lacks the other two.
 function Get-EpicLaunchUri($inst) {
-    if (-not $inst.AppName) { return $null }
-    $id = $inst.AppName
-    if ($inst.CatalogNamespace -and $inst.CatalogItemId) {
-        $id = "$($inst.CatalogNamespace)%3A$($inst.CatalogItemId)%3A$($inst.AppName)"
-    }
-    return "com.epicgames.launcher://apps/$id`?action=launch&silent=true"
+    # FF7VR Epic AutoStart v0.2 - FFVII Remake Intergrade
+    return 'com.epicgames.launcher://apps/6f43ab8025ad42d18510aa91e9eb688b%3Aa763ee8aa3ab407a811bf075ef0b4c58%3Ab25ba0f04dc9434f8a04a062719e7aa7?action=launch&silent=true'
 }
 
 # ------------------------------------------------------------------ Microsoft Store / Xbox app

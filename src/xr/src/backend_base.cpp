@@ -522,6 +522,8 @@ bool BackendBase::TransferQuad(const SubmitDesc& desc, const QuadLayer& q, const
     src.encoding = q.encoding;
     src.arraySlice = q.arraySlice;
     src.mipLevel = q.mipLevel;
+    src.promptRegion = q.promptRegion;
+    src.promptOnly = q.promptOnly;
     // The layer image holds premultiplied alpha (see SourceAlpha).
     src.alpha = !q.alphaBlend                                         ? BlitAlpha::Opaque
                 : q.sourceAlpha == SourceAlpha::Straight              ? BlitAlpha::Straight

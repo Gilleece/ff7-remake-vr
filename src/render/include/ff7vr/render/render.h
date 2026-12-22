@@ -146,6 +146,10 @@ bool RelocateViews(uint64_t frameId, xr::View views[2]);
 // and the number of frames measured so far. False while nothing has been measured.
 bool GetGpuFrameTime(float* ms, uint64_t* samples);
 
+// Scene-only timestamps. Ignore queries issued before a movie started.
+uint64_t MovieSceneIssued();
+uint64_t MovieSceneResult(unsigned* microseconds);
+
 // ============================ UI LAYER =====================================
 // In stereo the game's in-game UI (HUD, command menu, menus, dialogue) is drawn
 // once into its own texture and shown on a quad layer floating in front of the
@@ -189,6 +193,8 @@ struct UiPanelPlacement {
     int align = 0;
 };
 bool UiPanel(UiPanelPlacement* out);
+// Game thread: fixed field icon projection, normalized HUD texture coordinates.
+void MarkFieldPrompt(float x, float y);
 // Game thread, every stereo frame: the game camera's horizontal field of view in degrees
 // (the one it places world-anchored UI elements with), for [ui] align = 2.
 void SetGameFov(float degrees);

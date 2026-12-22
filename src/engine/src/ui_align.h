@@ -44,10 +44,15 @@ std::string status();
 // whose chain contains one keeps the game camera's view).
 std::string callers_command(const std::string& args);
 void set_skip(const std::string& list);
-// [ui] align_target_test: 1 = the game's field-target selection test sees the panel's view
-// too; 0 (default) = it keeps the game camera's view (the prompts' placement is aligned
-// either way).
-void set_target_test_panel(bool panel);
+// [ui] align_target_test: 0 (default) = game camera; 1 = narrow UI panel;
+// 2 (experimental) = actual HMD pose + original game FOV, for first person only.
+// 3 (highly experimental) = mode 2 plus distance-guarded HMD-centre facing rescue.
+// 4 (highly experimental) = mode 3 with narrow left/right and extended downward range
+// to permit close floor-level objects without looking down; uses the same verified hook.
+// Modes 3/4 require the classifier's independently verified prologue.
+// Modes affect only the object-choice test, not the icon's position or world rendering.
+void set_target_test_mode(int mode);
+void set_target_test_panel(bool panel);  // compatibility wrapper for 0/1
 // [ui] align_clamp: 1 (default) = a marker whose object lies outside the panel's view (but
 // in front of the head) is placed on the panel's edge in the object's direction instead of
 // off the panel; 0 = it is placed where the projection puts it (off the panel, not seen).

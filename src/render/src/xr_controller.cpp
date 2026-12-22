@@ -1,6 +1,7 @@
 #include "xr_controller.h"
 
 #include "pause_on_remove.h"
+#include "prompt_copy.h"
 
 #include "comfort.h"
 #include "buffer_pool.h"
@@ -25,6 +26,10 @@
 #include <sstream>
 
 namespace ff7vr::render {
+static prompt_copy::Signal s_promptCopy;
+void MarkFieldPrompt(float x, float y) {
+    s_promptCopy.publish(x, y, GetTickCount64());
+}
 namespace {
 
 using Microsoft::WRL::ComPtr;
@@ -261,6 +266,9 @@ void XrController::TryInit() {
         screenLayer_ = 0;
         screenW_ = screenH_ = 0;
         uiLayer_ = 0;
+        promptLayer_ = 0;
+        promptFailed_ = false;
+        s_promptCopy.clear();
         uiW_ = uiH_ = uiSrcW_ = uiSrcH_ = 0;
         uiShownLast_ = false;
         menuLayer_ = 0;
@@ -407,6 +415,9 @@ void XrController::Teardown(TeardownReason why, const char* text) {
         screenLayer_ = 0;
         screenW_ = screenH_ = 0;
         uiLayer_ = 0;
+        promptLayer_ = 0;
+        promptFailed_ = false;
+        s_promptCopy.clear();
         uiW_ = uiH_ = uiSrcW_ = uiSrcH_ = 0;
         uiShownLast_ = false;
         menuLayer_ = 0;
@@ -610,6 +621,9 @@ bool XrController::EnsureScreenLayer(const PresentInfo& p) {
 bool XrController::EnsureUiLayer(const UiLayerSource& s) {
     const DXGI_FORMAT fmt = TypedFormat(s.viewFormat);
     if (uiLayer_ && uiSrcW_ == s.width && uiSrcH_ == s.height && uiFmt_ == fmt) return true;
+    if (promptLayer_) backend_->DestroyQuadLayer(promptLayer_);
+    promptLayer_ = 0;
+    promptFailed_ = false;
     if (uiLayer_) backend_->DestroyQuadLayer(uiLayer_);
     uiLayer_ = 0;
     uiShownLast_ = false;
@@ -667,8 +681,8 @@ bool XrController::MenuQuad(const PresentInfo& p, const Waited& w, xr::QuadLayer
             std::lock_guard lk(uiMutex_);
             follow = cfg_.uiFollowHead;
         }
-        menuHeadLocked_ = follow;
-        if (follow) {
+        menuHeadLocked_ = cfg_.visibleUiFollowsHead(follow);
+        if (menuHeadLocked_) {
             menuPose_ = xr::Pose{xr::Quat{}, xr::Vec3{0.0f, 0.0f, -f.distance}};
         } else {
             // The head in the quad layers' space (without the snap turn): the views' head
@@ -731,7 +745,7 @@ void XrController::SubmitOne(const PresentInfo& p, const Waited& w, const Pendin
     xr::SubmitDesc d;
     xr::QuadLayer q;
     xr::QuadLayer uq;
-    xr::QuadLayer quads[2];  // back to front: the HUD panel or the virtual screen, then the settings panel
+    xr::QuadLayer quads[3];  // HUD or screen, optional prompt copy, settings
     uint32_t quadCount = 0;
     StereoSubmit s;
     ComPtr<ID3D11Texture2D> stereoTex;
@@ -819,12 +833,54 @@ void XrController::SubmitOne(const PresentInfo& p, const Waited& w, const Pendin
                 uq.rect = xr::Rect{0, 0, ui->src.width, ui->src.height};
                 uq.sourceAlpha = ui->src.alpha;
             }
-            uq.space = follow ? xr::LayerSpace::Head : xr::LayerSpace::World;
+            // The engine still receives the full head-locked panel via UiPanel().
+            // Only the final visible quad is anchored in the room.
+            uq.space = cfg_.visibleUiFollowsHead(follow) ? xr::LayerSpace::Head : xr::LayerSpace::World;
+            if (cfg_.uiFixedDisplay && follow) {
+                static bool loggedSplit = false;
+                if (!loggedSplit) {
+                    loggedSplit = true;
+                    log::info("HUD7: head-locked projection, world-locked visible HUD, align={}", align);
+                }
+            }
             uq.pose.position = xr::Vec3{ox, oy, -dist};
             uq.height = size;
             uq.width = size * aspect;
             uq.alphaBlend = true;
             quads[quadCount++] = uq;
+            // HMD15: reuse the current transparent HUD, not the desktop or a previous image.
+            // Only change display routing. Keep field selection and input unchanged.
+            if (fresh && cfg_.promptCopy && cfg_.uiFixedDisplay && follow && !promptFailed_ && !menu::IsOpen()) {
+                const auto crop = s_promptCopy.crop(GetTickCount64(), uiSrcW_, uiSrcH_, std::max(260u, cfg_.promptCrop));
+                if (crop.side) {
+                    if (!promptLayer_) {
+                        const xr::QuadLayerCreateDesc desc{crop.side, crop.side, uiFmt_};
+                        const auto result = backend_->CreateQuadLayer(desc, &promptLayer_);
+                        if (result != xr::Result::Ok || !promptLayer_) {
+                            promptLayer_ = 0;
+                            promptFailed_ = true;
+                            log::warn("HMD15: prompt layer unavailable ({}) - original HUD only", xr::ToString(result));
+                        } else {
+                            log::info("HMD15: head prompt crop x={} y={} side={} HUD={}x{}", crop.x, crop.y, crop.side, uiSrcW_, uiSrcH_);
+                        }
+                    }
+                    if (promptLayer_) {
+                        xr::QuadLayer copy = uq;
+                        copy.layer = promptLayer_;
+                        copy.rect = xr::Rect{crop.x, crop.y, crop.side, crop.side};
+                        copy.space = xr::LayerSpace::Head;
+                        copy.pose.position = xr::Vec3{0.0f, -dist * cfg_.promptDrop, -dist};
+                        copy.width = copy.height = size * static_cast<float>(crop.side) / static_cast<float>(uiSrcH_);
+                        if (uq.sourceAlpha == xr::SourceAlpha::PremultipliedInverted &&
+                            crop.side * 2160u >= uiSrcH_ * 356u) {
+                            quads[quadCount - 1].promptRegion = copy.rect;
+                            copy.promptRegion = copy.rect;
+                            copy.promptOnly = true;
+                            quads[quadCount++] = copy;
+                        }
+                    }
+                }
+            }
             uiShown = true;
         }
     }
@@ -1206,7 +1262,7 @@ std::string XrController::UiCommand(const std::string& args) {
         return std::format("ok ui layer {} ({}), {:.2f} m high at {:.2f} m, offset {:.2f} {:.2f}, {}, on the window {}; image {}x{} from {}x{}; "
                            "frames {} held {} dropped {}",
                            uiOn_.load() ? "on" : "off", UiLayerWanted() ? "active" : "inactive", cfg_.uiSize, cfg_.uiDistance, cfg_.uiOffsetX,
-                           cfg_.uiOffsetY, cfg_.uiFollowHead ? "head-locked" : "world-locked", uiMirror_.load() ? "too" : "no", uiW_, uiH_,
+                           cfg_.uiOffsetY, cfg_.visibleUiFollowsHead(cfg_.uiFollowHead) ? "head-locked" : "world-locked", uiMirror_.load() ? "too" : "no", uiW_, uiH_,
                            uiSrcW_, uiSrcH_, uiSubmitted_.load(), uiHeld_.load(), uiDropped_.load()) +
                "; " + ui_battle::Text() +
                std::format("; align {} (game camera FOV {:.1f} deg), shown {:.2f} x {:.2f} m at {:.2f} m", cfg_.uiAlign, gameFov_.load(),
@@ -1254,7 +1310,7 @@ std::string XrController::UiCommand(const std::string& args) {
         return usage;
     }
     log::info("render: UI layer {:.2f} m high at {:.2f} m, offset {:.2f} {:.2f}, {}, align {}", cfg_.uiSize, cfg_.uiDistance, cfg_.uiOffsetX,
-              cfg_.uiOffsetY, cfg_.uiFollowHead ? "head-locked" : "world-locked", cfg_.uiAlign);
+              cfg_.uiOffsetY, cfg_.visibleUiFollowsHead(cfg_.uiFollowHead) ? "head-locked" : "world-locked", cfg_.uiAlign);
     return "ok";
 }
 

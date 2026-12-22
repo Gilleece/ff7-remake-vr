@@ -38,6 +38,7 @@ constexpr Default kDefaults[] = {
     {"stereo", "world_scale", "1.0"},
     {"stereo", "decoupled_pitch", "1"},
     {"stereo", "scripted_pitch", "1"},
+    {"stereo", "scripted_pitch_battle", "0"},
     {"stereo", "positional", "1"},
     {"stereo", "mirror", "crop"},
     {"stereo", "movie_screen", "1"},

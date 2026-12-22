@@ -88,6 +88,8 @@ struct BlitSource {
     // Transfer: stretch the region to the whole destination (width x height) instead of
     // copying it 1:1 when it is smaller (or scaling it down with its aspect when larger).
     bool fill = false;
+    Rect promptRegion{}; // full-source pixels, zero disables routing
+    bool promptOnly = false;
 };
 
 struct BlitDest {
