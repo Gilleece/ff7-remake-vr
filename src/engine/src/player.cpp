@@ -18,6 +18,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -26,6 +27,7 @@
 #include <cstring>
 #include <format>
 #include <functional>
+#include <string>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -71,6 +73,30 @@ uobj::Lookup* g_child_lookup = nullptr;  // SceneComponent.GetChildrenComponents
 enum BoneFn : std::size_t { kHideBone, kUnHideBone, kIsBoneHidden, kGetParentBone };
 uobj::Lookup* g_bone_lookup = nullptr;
 uobj::Lookup* g_pass_lookup = nullptr;  // PrimitiveComponent.SetRenderInMainPass
+// DLC/event cinematic detection: reuse the existing UObject lookup and ProcessEvent
+// infrastructure. UE4SS v0.2 confirmed the reflected function belongs to
+// MovieSceneSequencePlayer; the live players are LevelSequencePlayer objects.
+uobj::Lookup* g_sequence_lookup = nullptr;
+struct EventSequence {
+    void* obj = nullptr;
+    int index = -1;
+    std::string path;
+};
+std::vector<EventSequence> g_event_sequences;
+int g_event_scan = 0;
+std::atomic<bool> g_event_sequence_playing{false};
+// v0.3 diagnostics: observation only, never used for the camera or pitch decision.
+struct DlcV03SequenceStats {
+    std::uint64_t polls = 0;
+    std::uint64_t scan_candidates = 0;
+    std::uint64_t scan_rejected_paths = 0;
+    std::uint64_t scan_found = 0;
+    std::uint64_t isplaying_calls = 0;
+    std::uint64_t isplaying_failures = 0;
+    std::uint64_t isplaying_true = 0;
+    std::string rejected_example;  // first unmatched sequence path in the current 1 s window
+};
+DlcV03SequenceStats g_dlc_v03_seq{};
 // Camera collision: KismetSystemLibrary.LineTraceSingle called on the library's class default
 // object; the parameter and FHitResult offsets are read from reflection (UStruct::Children).
 enum TraceFn : std::size_t { kLineTrace, kKismetCdo, kHitResultStruct };
@@ -109,8 +135,17 @@ std::atomic<int> g_combat_override{-1};
 std::atomic<bool> g_battle_wanted{false};  // set_battle_signal_wanted
 std::atomic<std::uint64_t> g_pad_toggles{0};
 
+// Personal test: free 3-axis third-person camera offset (centimetres, character yaw frame).
+// Positive forward moves toward the character; negative forward moves farther away.
+// Applied only to level/game boom, after normal collision & mode transitions.
+std::atomic<float> g_freecam_forward_cm{0.0f}; // Start at the game's original third-person camera position
+std::atomic<float> g_freecam_right_cm{0.0f};
+std::atomic<float> g_freecam_up_cm{0.0f};
+
 // Game thread state.
 struct State {
+    FVector interaction_third{};
+    int interaction_mode = 0;
     void* pc = nullptr;
     void* pawn = nullptr;
     void* view_target = nullptr;
@@ -861,6 +896,67 @@ int read_battle() {
     return v != 0 ? 1 : 0;
 }
 
+// Game-thread-only. Read-only detection of event level sequences (not generic
+// sequences used for background/ambient animations). A full object scan is spread
+// over multiple game frames, while already discovered sequences are polled each
+// frame. /Cut/EV_ is grounded in the Yuffie DLC trace from UE4SS v0.2.
+void poll_event_sequences() {
+    if (!g_sequence_lookup) return;
+    ++g_dlc_v03_seq.polls;
+    if (!g_sequence_lookup->ready()) {
+        // Never change the lookup cadence/behaviour. Its readiness is separately
+        // reported by the once-per-second player tick snapshot below.
+        g_sequence_lookup->step();
+        return;
+    }
+
+    const int n = uobj::num_objects();
+    if (n <= 0) return;
+    if (g_event_scan >= n) g_event_scan = 0;
+    const int end = std::min(n, g_event_scan + 16384);
+    for (int i = g_event_scan; i < end; ++i) {
+        void* obj = uobj::object_at(i);
+        if (!obj || !uobj::class_named(obj, "LevelSequencePlayer") || uobj::pending_kill(obj) || uobj::is_template(obj)) continue;
+        if (std::any_of(g_event_sequences.begin(), g_event_sequences.end(),
+                        [obj](const EventSequence& p) { return p.obj == obj; })) continue;
+        ++g_dlc_v03_seq.scan_candidates;
+        const std::string path = uobj::path_of(obj);
+        if (path.find("/Cut/EV_") == std::string::npos) {
+            ++g_dlc_v03_seq.scan_rejected_paths;
+            if (g_dlc_v03_seq.rejected_example.empty()) g_dlc_v03_seq.rejected_example = path;
+            continue;
+        }
+        if (g_event_sequences.size() >= 64) break;
+        ++g_dlc_v03_seq.scan_found;
+        log::info("player: event sequence found {}", path);
+        g_event_sequences.push_back(EventSequence{obj, i, path});
+    }
+    g_event_scan = end >= n ? 0 : end;
+
+    bool any_playing = false;
+    std::string current;
+    for (auto it = g_event_sequences.begin(); it != g_event_sequences.end();) {
+        if (it->index >= n || uobj::object_at(it->index) != it->obj || uobj::pending_kill(it->obj)) {
+            it = g_event_sequences.erase(it);
+            continue;
+        }
+        alignas(16) std::uint8_t params[16]{};
+        // MovieSceneSequencePlayer.IsPlaying has no inputs; the bool return is at +0.
+        ++g_dlc_v03_seq.isplaying_calls;
+        const bool call_ok = uobj::call(it->obj, g_sequence_lookup->get(0), params);
+        if (!call_ok) ++g_dlc_v03_seq.isplaying_failures;
+        if (call_ok && params[0] != 0) {
+            ++g_dlc_v03_seq.isplaying_true;
+            any_playing = true;
+            current = it->path;
+        }
+        ++it;
+    }
+    const bool prior = g_event_sequence_playing.exchange(any_playing);
+    if (prior != any_playing)
+        log::info("player: event sequence {}{}", any_playing ? "playing " : "ended", any_playing ? current : "");
+}
+
 double seconds_now() {
     static const auto start = std::chrono::steady_clock::now();
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -984,6 +1080,7 @@ void init(std::uint8_t* object_array, std::uint8_t* name_pool, void** gengine) {
         {"GetParentBone", "SkinnedMeshComponent", "Function"},
     });
     g_pass_lookup = new uobj::Lookup({{"SetRenderInMainPass", "PrimitiveComponent", "Function"}});
+    g_sequence_lookup = new uobj::Lookup({{"IsPlaying", "MovieSceneSequencePlayer", "Function"}});
     g_trace_lookup = new uobj::Lookup({
         {"LineTraceSingle", "KismetSystemLibrary", "Function"},
         {"Default__KismetSystemLibrary", "", "KismetSystemLibrary"},
@@ -1024,7 +1121,18 @@ void tick(bool stereo, float delta_seconds) {
             for (const auto& e : g_lookup->entries())
                 if (!e.obj) log::warn("player: {} ({}) not found", e.name, e.outer);
         }
-        if (!g_lookup->ready()) return;
+        if (!g_lookup->ready()) {
+            static auto v03_last_unready = std::chrono::steady_clock::time_point{};
+            const auto now = std::chrono::steady_clock::now();
+            if (now - v03_last_unready >= std::chrono::seconds(1)) {
+                v03_last_unready = now;
+                log::info("DLCV03 init: tick={} stereo={} player_lookup_ready=0 player_passes={} sequence_lookup_ready={} sequence_passes={} (sequence polling not reached)",
+                          g.frame, stereo ? 1 : 0, g_lookup->passes(),
+                          g_sequence_lookup && g_sequence_lookup->ready() ? 1 : 0,
+                          g_sequence_lookup ? g_sequence_lookup->passes() : -1);
+            }
+            return;
+        }
         log::info("player: reflected functions found (K2_GetPawn {}, GetViewTarget {})", g_lookup->get(kGetPawn),
                   g_lookup->get(kGetViewTarget));
     }
@@ -1050,7 +1158,73 @@ void tick(bool stereo, float delta_seconds) {
     // AController::GetViewTarget is virtual: the player controller's version returns its
     // camera manager's view target.
     g.view_target = g.pc ? get_ptr(kGetViewTarget, g.pc) : nullptr;
+    poll_event_sequences();
+    // v0.3: report once per second even when NO sequence is found. This separates
+    // first-load lookup/scan failures from a genuine IsPlaying(false) result.
+    {
+        static auto v03_last_snapshot = std::chrono::steady_clock::time_point{};
+        const auto now = std::chrono::steady_clock::now();
+        if (now - v03_last_snapshot >= std::chrono::seconds(1)) {
+            v03_last_snapshot = now;
+            log::info(
+                "DLCV03 player: tick={} stereo={} pc={} pawn={} pawn_class={} view={} view_class={} "
+                "seq_lookup={} seq_passes={} seq_objects={} seq_scan={}/{} seq_active={} "
+                "polls={} candidates={} rejected={} found={} isplaying_calls={} failed={} true={} reject_example={} "
+                "cam_kind={} cam_t={:.2f} follow={} target_ok={} fp_selected={} blend={:.2f} battle={}",
+                g.frame, stereo ? 1 : 0, g.pc, g.pawn,
+                g.pawn ? uobj::object_name(uobj::class_of(g.pawn)) : std::string("none"),
+                g.view_target ? uobj::object_name(g.view_target) : std::string("none"),
+                g.view_target ? uobj::object_name(uobj::class_of(g.view_target)) : std::string("none"),
+                g_sequence_lookup && g_sequence_lookup->ready() ? 1 : 0,
+                g_sequence_lookup ? g_sequence_lookup->passes() : -1,
+                g_event_sequences.size(), g_event_scan, uobj::num_objects(),
+                g_event_sequence_playing.load(std::memory_order_relaxed) ? 1 : 0,
+                g_dlc_v03_seq.polls, g_dlc_v03_seq.scan_candidates, g_dlc_v03_seq.scan_rejected_paths,
+                g_dlc_v03_seq.scan_found, g_dlc_v03_seq.isplaying_calls,
+                g_dlc_v03_seq.isplaying_failures, g_dlc_v03_seq.isplaying_true,
+                g_dlc_v03_seq.rejected_example.empty() ? std::string("-") : g_dlc_v03_seq.rejected_example,
+                g.cam_kind, g.cam_t, g.follow_camera ? 1 : 0, g.target_ok ? 1 : 0,
+                g.first_person ? 1 : 0, g.blend, g.in_battle ? 1 : 0);
+            g_dlc_v03_seq = {};
+        }
+    }
+    // Authored DLC event camera takes priority over the first-person follow camera.
+    // The user's 1P/3P selection is not changed and will resume after the sequence.
+    const bool event_sequence = g_event_sequence_playing.load(std::memory_order_relaxed);
+    if (event_sequence) {
+        g.follow_camera = false;
+        g.orbit_frames = 0;
+        g.orbit_time = 0.0;
+    }
 
+    // Personal test hotkeys, only while game window has foreground focus:
+    // Hold F5 + Plus/Minus (numpad or main keyboard) to move forward/back,
+    // F5 + Up/Down to move up/down, Left/Right to move sideways,
+    // F5 + Enter to reset all offsets to the game's default camera.
+    // These keyboard controls are temporary; gamepad input can be added after verification.
+    {
+        DWORD cam_pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &cam_pid);
+        if (cam_pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_F5) & 0x8000)) {
+            const float delta = std::clamp(180.0f * g.dt, 0.0f, 45.0f); // cm per second
+            auto shift = [delta](std::atomic<float>& value, float sign) {
+                value.store(std::clamp(value.load() + sign * delta, -5000.0f, 5000.0f));
+            };
+            if ((GetAsyncKeyState(VK_ADD) & 0x8000) || (GetAsyncKeyState(VK_OEM_PLUS) & 0x8000))
+                shift(g_freecam_forward_cm, +1.0f);
+            if ((GetAsyncKeyState(VK_SUBTRACT) & 0x8000) || (GetAsyncKeyState(VK_OEM_MINUS) & 0x8000))
+                shift(g_freecam_forward_cm, -1.0f);
+            if (GetAsyncKeyState(VK_UP) & 0x8000) shift(g_freecam_up_cm, +1.0f);
+            if (GetAsyncKeyState(VK_DOWN) & 0x8000) shift(g_freecam_up_cm, -1.0f);
+            if (GetAsyncKeyState(VK_RIGHT) & 0x8000) shift(g_freecam_right_cm, +1.0f);
+            if (GetAsyncKeyState(VK_LEFT) & 0x8000) shift(g_freecam_right_cm, -1.0f);
+            if (GetAsyncKeyState(VK_RETURN) & 0x8000) {
+                g_freecam_forward_cm = 0.0f;
+                g_freecam_right_cm = 0.0f;
+                g_freecam_up_cm = 0.0f;
+            }
+        }
+    }
     // Toggle: keyboard (game window in front) and requests from other threads.
     int toggles = g_toggle_requests.exchange(0);
     const int vk = s.toggle_key.load();
@@ -1097,9 +1271,9 @@ void tick(bool stereo, float delta_seconds) {
         g.orbit_frames = 0;
         g.orbit_time = 0.0;
     }
-    const bool fp_target = stereo && s.fp_available.load() && g.first_person && g.follow_camera;
+    const bool fp_target = stereo && s.fp_available.load() && g.first_person && g.follow_camera && !event_sequence;
     const float step = s.blend_seconds.load() > 0.0f ? delta_seconds / s.blend_seconds.load() : 1.0f;
-    if (!g.follow_camera || !stereo) g.blend = 0.0f;  // authored camera: cut, no blend
+    if (!g.follow_camera || !stereo || event_sequence) g.blend = 0.0f;  // authored event camera: no first-person blend
     else if (g.snap_first && fp_target) {
         g.blend = 1.0f;            // stereo starts in first person
         g.cam_out_valid = false;   // at once, without a move from the third-person frames before
@@ -1150,6 +1324,13 @@ void note_mode(const char* mode, const std::string& reason) {
 static bool mode_camera(FRotator& rotation, FVector& location, bool decoupled, bool& force_decouple, int& kind) {
     force_decouple = false;
     kind = 0;
+    g.interaction_mode = 0;
+    // During a measured /Cut/EV_ sequence, keep the game's original cinematic
+    // camera even if its ViewTarget is EndCameraActor and the pawn is nearby.
+    if (g_event_sequence_playing.load(std::memory_order_relaxed)) {
+        note_mode("game camera", "event sequence playing");
+        return false;
+    }
     if (!g_lookup || !g_lookup->ready() || !g.pawn) {
         note_mode("game camera", "no controlled pawn");
         return false;
@@ -1207,13 +1388,19 @@ static bool mode_camera(FRotator& rotation, FVector& location, bool decoupled, b
     }
     const math::Quat q_yaw = math::quat_from_rotator(FRotator{0.0f, rotation.Yaw, 0.0f});
     FVector third = location;
+    const int target_mode = g.blend >= 1.0f && g.first_person && !g.in_battle && g.stereo
+                                ? s.interaction_origin.load() : 0;
     const bool level = decoupled && s.level_boom.load();
     if (level) {
         // Where the camera would be at zero pitch around the pivot.
         const math::Vec pivot{g.pawn_loc.X, g.pawn_loc.Y, g.pawn_loc.Z + s.pivot_height.load()};
         const math::Vec lv = math::level_boom(rotation, location, pivot);
         third = FVector{static_cast<float>(lv.x), static_cast<float>(lv.y), static_cast<float>(lv.z)};
-        if (g.blend < 1.0f) third = collide_boom(pivot, third);  // not needed in first person
+        if (g.blend < 1.0f) third = collide_boom(pivot, third);
+        // Never feed the extra collision result back into the first-person eye blend.
+        if (target_mode) g.interaction_third = collide_boom(pivot, third);
+    } else if (target_mode) {
+        g.interaction_third = third;
     }
     if (g.blend <= 0.0f) {
         location = third;
@@ -1224,6 +1411,7 @@ static bool mode_camera(FRotator& rotation, FVector& location, bool decoupled, b
         return level;
     }
     kind = 3;
+    g.interaction_mode = target_mode;
     // First-person eye: the head bone plus head_offset, or the pawn's location plus eye_offset.
     FVector base = g.pawn_loc;
     math::Vec local{s.eye_forward.load(), s.eye_right.load(), s.eye_up.load()};
@@ -1302,14 +1490,40 @@ static void move_between_modes(FVector& location, int kind) {
     location.Z += g.cam_apply.Z;
 }
 
+static void apply_third_offset(const FRotator& rotation, FVector& location) {
+    const math::Quat yaw = math::quat_from_rotator(FRotator{0.0f, rotation.Yaw, 0.0f});
+    const math::Vec local{g_freecam_forward_cm.load(), g_freecam_right_cm.load(), g_freecam_up_cm.load()};
+    const math::Vec world = math::rotate(yaw, local);
+    location.X += static_cast<float>(world.x);
+    location.Y += static_cast<float>(world.y);
+    location.Z += static_cast<float>(world.z);
+}
+
 bool adjust_camera(FRotator& rotation, FVector& location, bool decoupled, bool& force_decouple) {
     int kind = 0;
     const bool changed = mode_camera(rotation, location, decoupled, force_decouple, kind);
     move_between_modes(location, kind);
+    if (g.interaction_mode) apply_third_offset(rotation, g.interaction_third);
+    // Personal test: apply after collision and blend, equally to both eye bases.
+    // kind 0 = game/scripted camera, 3 = first person: leave these unchanged.
+    if (kind == 1 || kind == 2) {
+        apply_third_offset(rotation, location);
+    }
     return changed || g.cam_t < 1.0f;
 }
 
+int interaction_origin(FVector& out) {
+    if (!g.interaction_mode || g.cam_frame != g.frame || g.cam_kind != 3 ||
+        !g.follow_camera || !g.target_ok || g.cam_t < 1.0f || !g_fp_shown.load() ||
+        g_event_sequence_playing.load()) return 0;
+    out = g.interaction_third;
+    return g.interaction_mode;
+}
+
+bool following_character() { return g.pawn && g.target_ok && g.follow_camera; }
+
 bool scripted_camera() { return g.cam_kind == 0 && g.cam_t >= 1.0f; }
+bool event_sequence_playing() { return g_event_sequence_playing.load(std::memory_order_relaxed); }
 void set_battle_signal_wanted(bool wanted) { g_battle_wanted.store(wanted, std::memory_order_relaxed); }
 bool in_battle() { return g.in_battle; }
 
@@ -1420,6 +1634,32 @@ std::string command(const std::string& args) {
             if (g.hidden_mode == 2) restore_meshes();  // hidden again with the new bone at the next frame
             return "ok head hide bone " + (name.empty() ? std::string("auto") : name);
         });
+    }
+    if (a[0] == "camoffset") {
+        if (a.size() == 1 || (a.size() == 2 && a[1] == "status"))
+            return std::format("ok third camera offset forward {:.1f} right {:.1f} up {:.1f} cm",
+                               g_freecam_forward_cm.load(), g_freecam_right_cm.load(), g_freecam_up_cm.load());
+        if (a.size() == 2 && a[1] == "reset") {
+            g_freecam_forward_cm = 0.0f; g_freecam_right_cm = 0.0f; g_freecam_up_cm = 0.0f;
+            return "ok third camera offset reset to zero";
+        }
+        if (a.size() == 4) {
+            char* end = nullptr;
+            const float forward = std::strtof(a[1].c_str(), &end);
+            if (!end || *end != '\0' || !std::isfinite(forward)) return "err invalid forward offset";
+            const float right = std::strtof(a[2].c_str(), &end);
+            if (!end || *end != '\0' || !std::isfinite(right)) return "err invalid right offset";
+            const float up = std::strtof(a[3].c_str(), &end);
+            if (!end || *end != '\0' || !std::isfinite(up)) return "err invalid up offset";
+            // Prevent accidental bad values, while still allowing motion through walls/objects.
+            if (std::fabs(forward) > 5000.0f || std::fabs(right) > 5000.0f || std::fabs(up) > 5000.0f)
+                return "err each offset must be within -5000..5000 cm";
+            g_freecam_forward_cm = forward;
+            g_freecam_right_cm = right;
+            g_freecam_up_cm = up;
+            return std::format("ok third camera offset forward {:.1f} right {:.1f} up {:.1f} cm", forward, right, up);
+        }
+        return "err usage: fp camoffset [status|reset|<forward_cm> <right_cm> <up_cm>]";
     }
     if (a[0] == "boom" && a.size() == 2) {
         s.level_boom = a[1] == "level";
@@ -1629,7 +1869,7 @@ std::string command(const std::string& args) {
         return r;
     }
     return "err fp status|toggle|first|third|available <0|1>|combat <0|1|auto|area|status>|combat objects <0|1>|combat exit <s>|combat classes <names>|offset <fwd> <right> <up>|hide <none|meshes|head|bones|pass>|"
-           "bob <0|1>|steady <s>|trace <frames> <csv path>|headbone <name|auto>|eye <head|offset>|headoffset <fwd> <right> <up>|boom <level|game>|pivot <cm>|blend <s>|camblend <s>|collision <0|1> [margin] [channel]|combatcam <level|game>|aim <cm>|miss <s>|find <name> [outer] [class]|"
+           "bob <0|1>|steady <s>|trace <frames> <csv path>|headbone <name|auto>|eye <head|offset>|headoffset <fwd> <right> <up>|camoffset [status|reset|<fwd_cm> <right_cm> <up_cm>]|boom <level|game>|pivot <cm>|blend <s>|camblend <s>|collision <0|1> [margin] [channel]|combatcam <level|game>|aim <cm>|miss <s>|find <name> [outer] [class]|"
            "classes <text>|chain <hex address>|funcs <text> [class text]|props <text> [class text]|call <obj|class> <Class.Function> [hex]|"
            "bones [text]";
 }

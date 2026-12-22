@@ -12,7 +12,7 @@ cbuffer BlitConstants : register(b0)
                        // 3: inverted premultiplied (alpha = 1 - coverage) -> premultiplied
     uint   encodeSrgb; // 1: the target stores gamma-encoded values in a non-sRGB view -> encode
                        //    (premultiplied output: rgb = encode(rgb / a) * a, blended in gamma space)
-    uint   pad;
+    float  promptRadius;
     // Picture adjustment (PictureAdjust in xr.h), used when picture != 0 and the
     // output is opaque (alphaMode 0). pic0: saturation, then the curve texture's
     // coordinate scale and offset (texel centres).
@@ -29,6 +29,7 @@ cbuffer BlitConstants : register(b0)
     // Unsharp mask on luminance, eye images only: sharp.x = amount (0: none), sharp.yz =
     // the source's texel size in UV.
     float4 sharp;
+    float4 prompt; // centre UV, UV per 2160p pixel, signed y (+head, -fixed)
 };
 
 Texture2DArray<float4> src : register(t0);
@@ -88,6 +89,31 @@ float4 PSMain(VSOut i) : SV_Target
 {
     float2 uv = uvOffset + i.uv * uvScale;
     float4 c = src.SampleLevel(samp, float3(uv, 0.0), 0.0);
+    [branch] if (prompt.w != 0.0)
+    {
+        float2 stepUV = abs(prompt.zw);
+        float2 d = (uv - prompt.xy) / stepUV;
+        // Preserve HMD14's full-colour text region. Only carry cyan/blue
+        // animation pixels outside it so white subtitles stay on the HUD.
+        bool baseArea = abs(d.x) < 255.0 && d.y > -197.0 && d.y < 184.0;
+        float radius = promptRadius - 5.0;
+        bool arcColour = c.b > c.r * 1.15 && c.g > c.r * 1.05 && c.b > 0.001;
+        bool inside = baseArea || (promptRadius > 265.0 && arcColour &&
+                                   abs(d.x) < radius && abs(d.y) < radius);
+        bool movePrompt = false;
+        [branch] if (inside)
+        {
+            // Inverted alpha. Check the background away from the moving arcs.
+            float2 spanUV = stepUV * float2(232,170);
+            float a0 = src.SampleLevel(samp, float3(prompt.xy + spanUV, 0), 0).a;
+            float a1 = src.SampleLevel(samp, float3(prompt.xy - spanUV, 0), 0).a;
+            spanUV.x = -spanUV.x;
+            float a2 = src.SampleLevel(samp, float3(prompt.xy + spanUV, 0), 0).a;
+            float a3 = src.SampleLevel(samp, float3(prompt.xy - spanUV, 0), 0).a;
+            movePrompt = min(min(a0,a1),min(a2,a3)) > 0.99;
+        }
+        if (movePrompt != (prompt.w > 0.0)) return float4(0,0,0,0);
+    }
     if (decodeSrgb != 0)
         c.rgb = SrgbToLinear(c.rgb);
     if (sharp.x > 0.0 && alphaMode == 0)

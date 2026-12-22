@@ -194,6 +194,8 @@ void read_camera_settings(const Config& cfg) {
     player::Settings& p = player::settings();
     const std::string boom = cfg.get_string("camera", "boom", "level");
     p.level_boom = boom != "game";
+    const auto origin = cfg.get_int("ui", "first_person_target_origin", 0);
+    p.interaction_origin = origin == 1 || origin == 2 ? static_cast<int>(origin) : 0;
     p.pivot_height = static_cast<float>(cfg.get_float("camera", "pivot_height", p.pivot_height.load()));
     p.follow_distance = static_cast<float>(cfg.get_float("camera", "follow_distance", p.follow_distance.load()));
     p.aim_tolerance = static_cast<float>(cfg.get_float("camera", "aim_tolerance", p.aim_tolerance.load()));
@@ -314,7 +316,7 @@ bool start(const StartupContext& ctx) {
         audio_listener::set_enabled(cfg.get_bool("first_person", "audio_listener", true));
         diag::set_battle_log(cfg.get_bool("first_person", "battle_log", false));
         diag::set_prompt_log(cfg.get_bool("first_person", "prompt_log", false));
-        ui_align::set_target_test_panel(cfg.get_bool("ui", "align_target_test", false));
+        ui_align::set_target_test_mode(static_cast<int>(cfg.get_int("ui", "align_target_test", 0)));
         ui_align::set_clamp(cfg.get_bool("ui", "align_clamp", true));
         {
             const std::string v = cfg.get_string("ui", "prompt_fixed", "1");
@@ -332,6 +334,7 @@ bool start(const StartupContext& ctx) {
         s.world_scale = static_cast<float>(cfg.get_float("stereo", "world_scale", 1.0));
         s.decouple_pitch = cfg.get_bool("stereo", "decoupled_pitch", true);
         s.scripted_pitch = cfg.get_bool("stereo", "scripted_pitch", true);
+        s.scripted_pitch_battle = cfg.get_bool("stereo", "scripted_pitch_battle", false);
         s.positional = cfg.get_bool("stereo", "positional", true);
         mirror::Mode mode{};
         if (mirror::parse_mode(cfg.get_string("stereo", "mirror", "crop"), mode)) s.mirror = static_cast<int>(mode);

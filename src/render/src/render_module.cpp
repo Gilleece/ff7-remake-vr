@@ -103,6 +103,10 @@ RenderConfig LoadConfig(const StartupContext& ctx) {
     r.uiOffsetX = static_cast<float>(std::clamp(c.get_float("ui", "offset_x", r.uiOffsetX), -20.0, 20.0));
     r.uiOffsetY = static_cast<float>(std::clamp(c.get_float("ui", "offset_y", r.uiOffsetY), -20.0, 20.0));
     r.uiFollowHead = c.get_bool("ui", "follow_head", r.uiFollowHead);
+    r.promptCopy = c.get_bool("ui", "hmd_prompt_copy", false);
+    r.promptCrop = static_cast<uint32_t>(std::clamp<long long>(c.get_int("ui", "hmd_prompt_crop", 460), 260, 600));
+    r.promptDrop = static_cast<float>(std::clamp(c.get_float("ui", "hmd_prompt_drop", 0.105), 0.0, 0.4));
+    r.uiFixedDisplay = c.get_bool("ui", "fixed_hud_display", false);
     r.uiLayerWidth = static_cast<uint32_t>(std::clamp<long long>(c.get_int("ui", "layer_width", r.uiLayerWidth), 0, 8192));
     r.uiMirror = c.get_bool("ui", "mirror", r.uiMirror);
     r.uiAlign = static_cast<int>(std::clamp<long long>(c.get_int("ui", "align", r.uiAlign), 0, 2));
@@ -259,7 +263,7 @@ bool start(const StartupContext& ctx) {
               cfg.xrEnabled ? "enabled" : "disabled", cfg.backend == xr::BackendType::Null ? "null" : "openxr", cfg.runtime,
               cfg.waitOnPresentThread ? "present" : "xr", cfg.screenWidth, cfg.screenDistance, log::narrow(cfg.captureDir.wstring()));
     log::info("render: UI layer in stereo {}: {:.2f} m high at {:.2f} m, offset {:.2f} {:.2f}, {}, image width {}, align {}", cfg.uiLayer ? "on" : "off",
-              cfg.uiSize, cfg.uiDistance, cfg.uiOffsetX, cfg.uiOffsetY, cfg.uiFollowHead ? "head-locked" : "world-locked", cfg.uiLayerWidth,
+              cfg.uiSize, cfg.uiDistance, cfg.uiOffsetX, cfg.uiOffsetY, cfg.visibleUiFollowsHead(cfg.uiFollowHead) ? "head-locked" : "world-locked", cfg.uiLayerWidth,
               cfg.uiAlign);
     log::info("render: picture {}; brightness keys up {} down {} (step {:.3f})", PictureText(cfg.picture), cfg.brightnessUpKey,
               cfg.brightnessDownKey, cfg.brightnessStep);

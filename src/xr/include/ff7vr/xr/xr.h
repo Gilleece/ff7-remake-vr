@@ -455,6 +455,8 @@ struct QuadLayer {
     // Opaque quads only: apply SubmitDesc::picture when the content is copied in (a
     // virtual screen showing the game; not a UI layer, whose text stays as drawn).
     bool adjustPicture = false;
+    Rect promptRegion{}; // full-source pixels, zero disables routing
+    bool promptOnly = false;
 };
 
 struct SubmitDesc {

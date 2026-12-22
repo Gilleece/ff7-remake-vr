@@ -178,7 +178,7 @@ struct BlitConstants {
     uint32_t decodeSrgb;
     uint32_t alphaMode;  // BlitAlpha
     uint32_t encodeSrgb;  // 1: store gamma-encoded values (non-sRGB view of a gamma-encoded target)
-    uint32_t pad;
+    float promptRadius;
     float pic0[4];  // saturation, curve coordinate scale, offset
     float pic1[4];
     uint32_t picture;  // 1: apply the picture adjustment (opaque output only)
@@ -186,8 +186,9 @@ struct BlitConstants {
     float vig0[4];  // comfort vignette: strength, radius, softness (half-heights), destination aspect (w / h)
     float vig1[4];  // centre in destination UV, then the uniform darkening (0..1)
     float sharp[4];  // unsharp mask: amount (0 = none), source texel size u, v
+    float prompt[4];
 };
-static_assert(sizeof(BlitConstants) == 128, "must match BlitConstants in blit.hlsl");
+static_assert(sizeof(BlitConstants) == 144, "must match BlitConstants in blit.hlsl");
 
 static bool WantsVignette(const BlitSource& src) {
     return src.alpha == BlitAlpha::Opaque && (src.vignette[0] > 0.0f || src.black > 0.0f);
@@ -527,6 +528,15 @@ bool Blitter::Transfer(ID3D11DeviceContext* ctx, const BlitSource& src, const Re
     c.uvScale[1] = float(readRect.height) / readH;
     c.decodeSrgb = (src.encoding == ColorEncoding::Srgb && !IsSrgbFormat(readFmt)) ? 1u : 0u;
     c.alphaMode = static_cast<uint32_t>(src.alpha);
+    if (src.promptRegion.width && src.alpha == BlitAlpha::PremultipliedInverted) {
+        const auto& r = src.promptRegion;
+        c.prompt[0] = float(r.x + int(r.width / 2) - rect.x + readRect.x) / readW;
+        c.prompt[1] = float(r.y + int(r.height / 2) - rect.y + readRect.y) / readH;
+        const float scale = float(mipH) / 2160.0f;
+        c.promptRadius = float(r.width) * 0.5f / scale;
+        c.prompt[2] = scale / float(readW);
+        c.prompt[3] = (src.promptOnly ? scale : -scale) / float(readH);
+    }
     const bool usePicture = picture && UpdateCurve(ctx, *src.picture);
     if (usePicture) {
         c.picture = 1;

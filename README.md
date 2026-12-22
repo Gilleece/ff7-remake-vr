@@ -1,3 +1,45 @@
+# FF7VR v1.6 – Unofficial Improvements
+
+This is an unofficial fork of [FF7VR v1.6 by Gilleece (SmallBaguette)](https://github.com/Gilleece/ff7-remake-vr).
+
+## Improvements
+
+- **HMD-based interaction targeting**  
+  Interaction detection follows the direction you look, independently of the fixed HUD.
+
+- **Head-locked interaction prompts**  
+  Interaction prompts appear near the center of your headset view while keeping the rest of the HUD in its original position.
+
+- **Improved first-person interaction**  
+  Retains third-person interaction detection in first-person mode, making it easier to interact with nearby objects without looking down excessively.
+
+- **GPU-based movie detection**  
+  Distinguishes full-screen pre-rendered movies from videos displayed on in-game monitors, preserving stereoscopic VR where appropriate.
+
+- **Epic Games compatibility**  
+  Improves game detection and automatic launching for the Epic Games Store version.
+
+- **Decoupled Pitch improvements**  
+  Fixes camera issues during Yuffie DLC events and adds an optional automatic adjustment during combat.
+
+- **Third-person camera adjustments**  
+  Adds controls for adjusting the third-person camera position.
+
+## Test Environment
+
+- Epic Games Store version
+- Meta Quest 3
+- Gamepad
+- First-person and third-person gameplay
+
+**Status:** Currently undergoing gameplay testing.
+
+Special thanks to SmallBaguette for creating this amazing VR mod.
+
+---
+
+## Original README
+
 # ff7vr: VR for FINAL FANTASY VII REMAKE INTERGRADE (PC)
 
 VR mod for FF7 Remake that adds first person, DLSS and DFR. The main goal here was performance as I found other mods, amazing as they are, to be much more demanding than I would have expected. This is still early days, I made this for myself and am just sharing. This was primarily vibe coded, just for transparency. 

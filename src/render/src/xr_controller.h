@@ -72,6 +72,12 @@ struct RenderConfig {
     float uiSize = 2.0f;  // height in metres; the width follows the UI's aspect ratio
     float uiOffsetX = 0.0f, uiOffsetY = 0.0f;
     bool uiFollowHead = false;
+    // Startup only. Keep the projection pose independent of the visible quad.
+    bool uiFixedDisplay = false;
+    bool promptCopy = false;
+    uint32_t promptCrop = 460;
+    float promptDrop = 0.105f;
+    bool visibleUiFollowsHead(bool follow) const { return follow && !uiFixedDisplay; }
     uint32_t uiLayerWidth = 1920;  // width of the layer image; 0 = the game's UI texture width
     bool uiMirror = true;          // draw the UI over the desktop window too (it is not in the eye images)
     // [ui] align: 1 = the game places world-anchored elements (markers, names) for the
@@ -294,13 +300,15 @@ private:
     std::condition_variable uiDumpCv_;
     bool havePendingUi_ = false;  // presenting thread, under uiMutex_
     PendingUi pendingUi_;         // presenting thread, under uiMutex_
+    xr::LayerHandle promptLayer_ = 0;  // RT, same lifetime and format as uiLayer_
+    bool promptFailed_ = false;
     xr::LayerHandle uiLayer_ = 0;  // RT
     uint32_t uiW_ = 0, uiH_ = 0, uiSrcW_ = 0, uiSrcH_ = 0;
     DXGI_FORMAT uiFmt_ = DXGI_FORMAT_UNKNOWN;
     bool uiShownLast_ = false;  // RT: the last stereo frame showed the UI quad
     std::atomic<uint64_t> uiSubmitted_{0}, uiHeld_{0}, uiDropped_{0};
     std::string uiLastSource_;  // RT, for status
-    // The UI quad as last shown (under uiMutex_) and when (QPC), for [ui] align.
+    // The UI projection panel (may differ from the displayed quad) (under uiMutex_) and when (QPC), for [ui] align.
     UiPanelPlacement uiPanel_{};
     int64_t uiPanelQpc_ = 0;
     std::atomic<float> gameFov_{0.0f};  // the game camera's horizontal FOV in degrees, 0 = unknown

@@ -1,5 +1,7 @@
 #include "movie_watch.h"
 
+#include "player.h"
+#include "ff7vr/render/render.h"
 #include "stereo_device.h"
 
 #include "ff7vr/core/log.h"
@@ -71,6 +73,41 @@ struct Player {
     int index;
     bool menu;
     std::string path;
+
+    enum class Route { idle, pending, world, flat };
+    Route route = Route::idle;
+    std::uint64_t last = 0;
+    unsigned ticks = 0, empty = 0, drawn = 0, us = 0, samples = 0;
+
+    bool wants_flat(bool playing, bool following) {
+        if (!playing) {
+            route = Route::idle;
+            return false;
+        }
+        if (route == Route::flat) return true;
+        if (route == Route::idle) {
+            last = render::MovieSceneIssued();
+            ticks = empty = drawn = us = samples = 0;
+            route = Route::pending;
+            return false;
+        }
+        unsigned duration = 0;
+        const auto id = render::MovieSceneResult(&duration);
+        if (id > last) {
+            last = id;
+            us = duration;
+            ++samples;
+            empty = us <= 20 ? empty + 1 : 0;
+            drawn = us >= 100 ? drawn + 1 : 0;
+            // Continue monitoring after KEEP_VR in case decoding preceded the
+            // disappearance of the 3D scene. Never use a flat frame to re-enable VR.
+            if (empty >= 3) route = Route::flat;
+            else if (drawn >= 3) route = Route::world;
+        }
+        if (route == Route::pending && ++ticks >= 15)
+            route = following ? Route::world : Route::flat;
+        return route == Route::flat;
+    }
 };
 std::vector<Player> g_players;  // game thread
 std::atomic<std::size_t> g_player_count{0};
@@ -405,6 +442,7 @@ void tick() {
         return;
     }
     if (!g_enabled.load()) {
+        for (auto& p : g_players) p.route = Player::Route::idle;
         if (g_playing.load()) update(false, {});
         return;
     }
@@ -428,7 +466,12 @@ void tick() {
                 alignas(16) std::uint8_t params[16]{};
                 ++g_calls;
                 if (process_event(it->obj, g_is_playing, params)) {
-                    if (params[0]) {
+                    const auto before = it->route;
+                    const bool flat = it->wants_flat(params[0] != 0, !it->menu && player::following_character());
+                    if (it->route != before && (flat || it->route == Player::Route::world))
+                        log::info("movie-filter v0.3: {} scene_us={} samples={} reason={} {}", flat ? "FLAT" : "KEEP_VR",
+                                  it->us, it->samples, it->empty >= 3 ? "empty" : (it->drawn >= 3 ? "drawn" : "fallback"), it->path);
+                    if (flat) {
                         any = true;
                         current = it->path;
                     }

@@ -18,7 +18,9 @@ using Microsoft::WRL::ComPtr;
 
 // One frame's measurement: the disjoint query around it, timestamps at the scene's start (t0),
 // the scene's end (t1) and the frame's Present (t2).
+std::atomic<uint64_t> g_sceneIssued{0}, g_sceneResult{0};
 struct Slot {
+    uint64_t serial = 0;
     ComPtr<ID3D11Query> disjoint, t[3];
     bool pending = false;  // issued, not read back yet
     bool haveEnd = false;  // the scene's end was marked (otherwise t1 = t2 and there is no "after")
@@ -81,6 +83,11 @@ void Collect() {
         const double toMs = 1000.0 / double(dj.Frequency);
         g_scene.Add(double(v[1] - v[0]) * toMs);
         if (s.haveEnd) {
+            // Single writer. Slots may finish out of order. Publish ID and duration together.
+            if (s.serial > (g_sceneResult.load() >> 16)) {
+                const double us = double(v[1] - v[0]) * toMs * 1000.0;
+                g_sceneResult.store((s.serial << 16) | static_cast<uint64_t>(us > 65535.0 ? 65535.0 : us));
+            }
             g_after.Add(double(v[2] - v[1]) * toMs);
             g_gpuFrameMs.store(static_cast<float>(double(v[2] - v[0]) * toMs), std::memory_order_relaxed);
             g_gpuFrameSamples.fetch_add(1, std::memory_order_release);
@@ -128,6 +135,7 @@ void SceneBegin() {
                 return;
             }
     }
+    s.serial = ++g_sceneIssued;
     g_ctx->Begin(s.disjoint.Get());
     g_ctx->End(s.t[0].Get());
     s.haveEnd = false;
@@ -180,6 +188,13 @@ std::string Command(const std::string& args) {
 }  // namespace ff7vr::render::scene_timing
 
 namespace ff7vr::render {
+
+uint64_t MovieSceneIssued() { return scene_timing::g_sceneIssued.load(); }
+uint64_t MovieSceneResult(unsigned* microseconds) {
+    const auto value = scene_timing::g_sceneResult.load();
+    *microseconds = static_cast<unsigned>(value & 65535u);
+    return value >> 16;
+}
 
 bool GetGpuFrameTime(float* ms, uint64_t* samples) {
     const uint64_t n = scene_timing::g_gpuFrameSamples.load(std::memory_order_acquire);

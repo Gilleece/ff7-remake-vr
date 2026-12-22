@@ -602,7 +602,7 @@ bool start_ui_layer(const StartupContext& ctx) {
         log::warn("ui: hooks could not be installed; the UI layer is not available");
         return false;
     }
-    dev_commands::add("uihook", "uihook status | once <0|1> | proj | align | callers [on|off|reset|skip <hex>] | clamp [0|1] | prompt [mode <1|first_person|0> | x <0..1> | y <0..1> | reset]: engine side of the UI layer (counters; one UI pass per frame in stereo; log the views' projections; marker alignment; the interaction prompt's fixed place)",
+    dev_commands::add("uihook", "uihook status | once <0|1> | proj | align | callers [on|off|reset|targettest <0|1|2|3>|targetprobe on|off|skip <hex>] | clamp [0|1] | prompt [mode <1|first_person|0> | x <0..1> | y <0..1> | reset]: engine side of the UI layer (counters; one UI pass per frame in stereo; log the views' projections; marker alignment; the interaction prompt's fixed place)",
                       [](std::string_view args) -> std::string {
                           std::string a(args);
                           while (!a.empty() && a.back() == ' ') a.pop_back();
@@ -619,7 +619,7 @@ bool start_ui_layer(const StartupContext& ctx) {
                               g_oncePerFrame = a.back() == '1';
                               return status();
                           }
-                          return "err usage: uihook status | once <0|1> | proj | align | callers [on|off|reset|skip <hex offsets>] | clamp [0|1] | prompt [...]";
+                          return "err usage: uihook status | once <0|1> | proj | align | callers [on|off|reset|targettest <0|1|2|3>|targetprobe on|off|skip <hex offsets>] | clamp [0|1] | prompt [...]";
                       });
     g_ready = true;
     log::info("ui: UI layer hooks installed in {} ms (BeginRenderingInGameUI +0x{:x}, EndRenderingInGameUI +0x{:x}, UI target member +0x{:x}, "
